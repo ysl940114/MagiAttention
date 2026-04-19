@@ -27,8 +27,10 @@ from torch.optim.lr_scheduler import LinearLR
 
 from magi_attention.api import (
     DistAttnConfig,
+    GrpCollConfig,
     compute_pad_size,
     dispatch,
+    dist_attn_runtime_dict_mgr,
     infer_varlen_mask_from_batch,
     magi_attn_varlen_key,
     squash_batch_dim,
@@ -38,6 +40,108 @@ from magi_attention.dist_attn_runtime_mgr import DistAttnRuntimeKey
 
 SEED = 42
 CHUNK_SIZE = 512  # chunk_size for magiattention
+_LOGGED_RUNTIME_KEYS: set[int] = set()
+
+
+def _env_int(name: str, default: int) -> int:
+    value = os.environ.get(name)
+    return default if value is None else int(value)
+
+
+def _cp_layout() -> str:
+    return os.environ.get("MAGI_EXAMPLE_CP_LAYOUT", "contiguous").lower()
+
+
+def _gpus_per_node() -> int:
+    return _env_int("GPUS_PER_NODE", torch.cuda.device_count())
+
+
+def _get_group_ranks(group: dist.ProcessGroup) -> list[int]:
+    ranks: list[int | None] = [None] * dist.get_world_size(group)
+    dist.all_gather_object(ranks, dist.get_rank(), group=group)
+    return [int(rank) for rank in ranks]
+
+
+def _build_rank_order(world_size: int) -> torch.Tensor:
+    layout = _cp_layout()
+    if layout == "contiguous":
+        return torch.arange(world_size)
+
+    if layout == "interleaved":
+        gpus_per_node = _gpus_per_node()
+        if world_size % gpus_per_node != 0:
+            raise ValueError(
+                f"world_size={world_size} must be divisible by GPUS_PER_NODE={gpus_per_node} "
+                "when MAGI_EXAMPLE_CP_LAYOUT=interleaved"
+            )
+        num_nodes = world_size // gpus_per_node
+        if num_nodes < 2:
+            raise ValueError(
+                "MAGI_EXAMPLE_CP_LAYOUT=interleaved requires at least 2 nodes"
+            )
+        rank_grid = torch.arange(world_size).reshape(num_nodes, gpus_per_node)
+        return rank_grid.transpose(0, 1).reshape(-1)
+
+    raise ValueError(
+        f"Unsupported MAGI_EXAMPLE_CP_LAYOUT={layout!r}. "
+        "Expected one of {'contiguous', 'interleaved'}."
+    )
+
+
+def _build_dist_attn_config(cp_group: dist.ProcessGroup) -> DistAttnConfig:
+    grpcoll_config = GrpCollConfig()
+
+    if os.environ.get("MAGI_ATTENTION_NATIVE_GRPCOLL", "0") == "1":
+        grpcoll_config = GrpCollConfig(
+            num_sms=_env_int("MAGI_EXAMPLE_GRPCOLL_NUM_SMS", 24),
+            nvl_chunk_size=_env_int("MAGI_EXAMPLE_NVL_CHUNK_SIZE", 8),
+            nvl_buffer_size=_env_int("MAGI_EXAMPLE_NVL_BUFFER_SIZE", 256),
+            rdma_chunk_size=_env_int("MAGI_EXAMPLE_RDMA_CHUNK_SIZE", 16),
+            rdma_buffer_size=_env_int("MAGI_EXAMPLE_RDMA_BUFFER_SIZE", 128),
+            num_nvl_bytes=_env_int("MAGI_EXAMPLE_NUM_NVL_BYTES", int(2e9)),
+            num_rdma_bytes=_env_int("MAGI_EXAMPLE_NUM_RDMA_BYTES", 0),
+        )
+
+        cp_ranks = _get_group_ranks(cp_group)
+        cp_nodes = sorted({rank // _gpus_per_node() for rank in cp_ranks})
+        if len(cp_nodes) > 1 and grpcoll_config.num_rdma_bytes <= 0:
+            raise ValueError(
+                "Cross-node CP group detected with MAGI_ATTENTION_NATIVE_GRPCOLL=1, "
+                "but MAGI_EXAMPLE_NUM_RDMA_BYTES=0. Set MAGI_EXAMPLE_NUM_RDMA_BYTES "
+                "to a positive value to validate internode native grpcoll."
+            )
+
+    return DistAttnConfig(grpcoll_config=grpcoll_config)
+
+
+def _log_runtime_state(
+    cp_group: dist.ProcessGroup,
+    dist_attn_runtime_key: DistAttnRuntimeKey,
+    dist_attn_config: DistAttnConfig,
+) -> None:
+    key_hash = hash(dist_attn_runtime_key)
+    if key_hash in _LOGGED_RUNTIME_KEYS:
+        return
+
+    runtime_mgr = dist_attn_runtime_dict_mgr.get(dist_attn_runtime_key)
+    if runtime_mgr is None:
+        raise RuntimeError("Failed to fetch DistAttnRuntimeMgr for runtime logging")
+
+    cp_ranks = _get_group_ranks(cp_group)
+    cp_nodes = sorted({rank // _gpus_per_node() for rank in cp_ranks})
+    if dist.get_rank(cp_group) == 0:
+        logger(
+            "MagiAttention runtime: "
+            f"cp_group_ranks={cp_ranks}, "
+            f"cp_nodes={cp_nodes}, "
+            f"cp_layout={_cp_layout()}, "
+            f"native_env={os.environ.get('MAGI_ATTENTION_NATIVE_GRPCOLL', '0')}, "
+            f"key.native_grpcoll={dist_attn_runtime_key.is_native_grpcoll_enable}, "
+            f"runtime.use_native_grpcoll={runtime_mgr.dist_attn_runtime.use_native_grpcoll}, "
+            f"grpcoll_config={dist_attn_config.grpcoll_config!r}, "
+            f"kernel_backend={dist_attn_runtime_key.kernel_backend}"
+        )
+    _LOGGED_RUNTIME_KEYS.add(key_hash)
 
 
 def _reduce_mean_among_cp(
@@ -144,9 +248,16 @@ def init_env(backend):
 
 
 def build_mesh():
-    device_mesh = torch.arange(0, dist.get_world_size()).reshape(
-        dist.get_world_size() // parallel_config["context_parallel_size"],  # dp_size
-        parallel_config["context_parallel_size"],
+    world_size = dist.get_world_size()
+    cp_size = parallel_config["context_parallel_size"]
+    if world_size % cp_size != 0:
+        raise ValueError(
+            f"world_size={world_size} must be divisible by context_parallel_size={cp_size}"
+        )
+
+    device_mesh = _build_rank_order(world_size).reshape(
+        world_size // cp_size,
+        cp_size,
     )
 
     device_mesh = DeviceMesh(
@@ -157,7 +268,10 @@ def build_mesh():
 
     # build the dp_cp mesh from flatten dp mesh and cp mesh
     device_mesh["dp", "cp"]._flatten("dp_cp")
-    logger(f"{device_mesh=}", rank=0)
+    logger(
+        f"{device_mesh=}, cp_layout={_cp_layout()}, gpus_per_node={_gpus_per_node()}",
+        rank=0,
+    )
 
     return device_mesh
 
@@ -251,7 +365,7 @@ def prepare_magi_attention(
 ):
     # ---   magi_attn_varlen_dispatch   --- #
 
-    dist_attn_config = DistAttnConfig()
+    dist_attn_config = _build_dist_attn_config(cp_group)
 
     dist_attn_runtime_key = magi_attn_varlen_key(
         cu_seqlens_q,
@@ -265,6 +379,8 @@ def prepare_magi_attention(
         causal=LlamaConfig().is_causal,
         dist_attn_config=dist_attn_config,
     )
+
+    _log_runtime_state(cp_group, dist_attn_runtime_key, dist_attn_config)
 
     x_padded = dispatch(input, key=dist_attn_runtime_key)
 

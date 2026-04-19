@@ -12,7 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import torch
+
+
+def _default_max_seqlen() -> int:
+    # The example squashes the local batch dimension before MagiAttention dispatch,
+    # so per-DP-rank position ids can reach local_batch_size * seqlen.
+    batch_size = int(os.environ.get("MAGI_EXAMPLE_BATCH_SIZE", 8))
+    seqlen = int(os.environ.get("MAGI_EXAMPLE_SEQLEN", 2048))
+    return max(8192, batch_size * seqlen)
 
 
 # config of llama model, default for llama-1b
@@ -35,7 +45,7 @@ class LlamaConfig:
         hp_params_dtype=torch.float32,
         params_dtype=torch.float32,
         is_causal=False,
-        max_seqlen=8192,
+        max_seqlen=None,
     ):
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
@@ -62,4 +72,8 @@ class LlamaConfig:
         self.hp_params_dtype = hp_params_dtype
         self.params_dtype = params_dtype
         self.is_causal = is_causal
-        self.max_seqlen = max_seqlen
+        self.max_seqlen = (
+            int(os.environ.get("MAGI_EXAMPLE_MAX_SEQLEN", _default_max_seqlen()))
+            if max_seqlen is None
+            else max_seqlen
+        )

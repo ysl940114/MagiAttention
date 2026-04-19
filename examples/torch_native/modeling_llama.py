@@ -122,6 +122,15 @@ def apply_rotary_pos_emb(
     """
     # with magi_attention
     if position_ids is not None:
+        min_pos = int(position_ids.min().item())
+        max_pos = int(position_ids.max().item())
+        if min_pos < 0 or max_pos >= cos.size(0):
+            raise ValueError(
+                "RoPE position_ids are out of range for the cached embeddings: "
+                f"min_pos={min_pos}, max_pos={max_pos}, max_seqlen={cos.size(0)}. "
+                "Increase MAGI_EXAMPLE_MAX_SEQLEN or reduce the per-DP-rank flattened "
+                "sequence length (roughly local_batch_size * seqlen)."
+            )
         cos = cos[position_ids]
         sin = sin[position_ids]
     else:

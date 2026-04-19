@@ -12,21 +12,37 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
+
+def _env_int(name: str, default: int) -> int:
+    value = os.environ.get(name)
+    return default if value is None else int(value)
+
+
+def _env_float(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    return default if value is None else float(value)
+
+
 data_config = dict(
-    seqlen=2048,
-    batch_size=8,
+    seqlen=_env_int("MAGI_EXAMPLE_SEQLEN", 2048),
+    batch_size=_env_int("MAGI_EXAMPLE_BATCH_SIZE", 8),
 )
 
 train_config = dict(
-    train_iters=10,
+    train_iters=_env_int("MAGI_EXAMPLE_TRAIN_ITERS", 10),
     optimizer_config=dict(
-        learning_rate=1e-3,
-        weight_decay=1e-2,
-        max_clip_grad_norm=1.0,
-        grad_rescale_factor=1e2,
+        learning_rate=_env_float("MAGI_EXAMPLE_LR", 1e-3),
+        weight_decay=_env_float("MAGI_EXAMPLE_WEIGHT_DECAY", 1e-2),
+        max_clip_grad_norm=_env_float("MAGI_EXAMPLE_MAX_CLIP_GRAD_NORM", 1.0),
+        grad_rescale_factor=_env_float("MAGI_EXAMPLE_GRAD_RESCALE_FACTOR", 1e2),
     ),
 )
 
 parallel_config = dict(
-    context_parallel_size=2, context_parallel_backend="magi_attention"
+    context_parallel_size=_env_int("MAGI_EXAMPLE_CP_SIZE", 2),
+    context_parallel_backend=os.environ.get(
+        "MAGI_EXAMPLE_CP_BACKEND", "magi_attention"
+    ),
 )

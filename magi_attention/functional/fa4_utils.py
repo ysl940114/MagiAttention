@@ -45,9 +45,10 @@ FFA_FA4_CACHE_DIR = os.environ.get(
 KERNEL_SYMBOL_NAME = "cached_kernel_func"
 
 
-COMPILED_META_DICT = {
-    "fwd": {
-        "cache_dict": _flash_attn_fwd.compile_cache,
+try:
+    COMPILED_META_DICT = {
+        "fwd": {
+            "cache_dict": _flash_attn_fwd.compile_cache,
         "arg_names": [
             "q",
             "k",
@@ -118,7 +119,9 @@ COMPILED_META_DICT = {
             "current_stream",
         ],
     },
-}
+    }
+except AttributeError:
+    COMPILED_META_DICT = {}
 
 
 def load_precompiled_ffa_fa4():
